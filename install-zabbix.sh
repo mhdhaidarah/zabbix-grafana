@@ -36,12 +36,10 @@ LOG=/var/log/zabbix-grafana-install.log
 # spinner with the elapsed time and the step's latest line. A failed step prints the end of the log and stops.
 echo "==== $(date -u +"%F %T UTC")" >> "${LOG}"; chmod 600 "${LOG}"
 TTY_OUT=0; [ -t 2 ] && TTY_OUT=1
-_cols() {  # the real width of the person's terminal (stderr), read again on every redraw so a resize is followed
-  local c; c="$(stty size <&2 2>/dev/null | awk '{print $2}')"
-  [ "${c:-0}" -ge 40 ] 2>/dev/null || c="$(tput cols 2>/dev/null || echo 100)"
-  [ "${c:-0}" -ge 40 ] 2>/dev/null || c=100
-  COLS="${c}"
-}
+# The real width of the person's terminal, followed on resize. Only bash's own checkwinsize is used: under
+# sudo-rs (Ubuntu 26.04) any stty/tput or terminal read from a child process is stopped and the installer freezes.
+shopt -s checkwinsize
+_cols() { /bin/true; COLS="${COLUMNS:-100}"; [ "${COLS}" -ge 40 ] 2>/dev/null || COLS=100; }
 _cols
 _line() { printf '\r\033[K%s' "${1:0:$((COLS - 1))}" >&2; }
 _bar() {   # _bar <percent> <text>
