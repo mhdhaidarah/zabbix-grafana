@@ -30,6 +30,94 @@ die()  { echo -e "\033[1;31mERROR: $*\033[0m" >&2; exit 1; }
 
 server_ip() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'; }
 rand() { local s; s="$(openssl rand -base64 48 | tr -d '/+=\n')"; echo "${s:0:${1:-20}}"; }
+LOG=/var/log/zabbix-grafana-install.log
+# ------------------------------------------------------------------ progress (shows the person it is working)
+# Every long step runs in the background with its output in ${LOG}; the screen shows a progress bar (apt) or a
+# spinner with the elapsed time and the step's latest line. A failed step prints the end of the log and stops.
+echo "==== $(date -u +"%F %T UTC")" >> "${LOG}"; chmod 600 "${LOG}"
+TTY_OUT=0; [ -t 2 ] && TTY_OUT=1
+COLS="$(tput cols 2>/dev/null || echo 80)"; [ "${COLS}" -ge 40 ] 2>/dev/null || COLS=80
+_line() { printf '\r\033[K%s' "${1:0:$((COLS - 1))}" >&2; }
+_bar() {   # _bar <percent> <text>
+  local p="$1" w=24 f; [ "${p}" -gt 100 ] && p=100; f=$((p * w / 100))
+  _line "  [$(printf '%*s' "${f}" '' | tr ' ' '#')$(printf '%*s' $((w - f)) '' | tr ' ' '.')] $(printf '%3d' "${p}")%  $2"
+}
+_fail() {  # _fail <label> <exit code>
+  echo >&2; echo -e "\033[1;31m  x ${1} failed (exit ${2}). Last lines of ${LOG}:\033[0m" >&2
+  tail -n 25 "${LOG}" | sed 's/^/    /' >&2
+  die "${1} failed. Full log: ${LOG}"
+}
+_done() { [ ${TTY_OUT} = 1 ] && _line ""; [ ${TTY_OUT} = 1 ] && printf '\r' >&2; echo -e "  \033[1;32mok\033[0m ${1} ($(( SECONDS - $2 ))s)" >&2; }
+_watch() { # _watch <pid> <label> <start>: spinner + elapsed + the newest log line, until <pid> ends
+  local pid="$1" label="$2" t0="$3" i=0 s='|/-\' last=0 tail_line
+  trap 'kill "${pid}" 2>/dev/null; echo >&2; die "Stopped."' INT TERM
+  [ ${TTY_OUT} = 1 ] || echo "  ... ${label}" >&2
+  while kill -0 "${pid}" 2>/dev/null; do
+    if [ ${TTY_OUT} = 1 ]; then
+      tail_line="$(tail -n 1 "${LOG}" 2>/dev/null | tr -d '\r' | tr -s '[:space:]' ' ')"
+      _line "  ${s:i++%4:1} ${label}  ($(( SECONDS - t0 ))s)  ${tail_line}"
+      sleep 0.25
+    else
+      sleep 1; if [ $(( SECONDS - last )) -ge 30 ]; then last=${SECONDS}; echo "  ... still working: ${label} ($(( SECONDS - t0 ))s)" >&2; fi
+    fi
+  done
+  trap - INT TERM
+}
+step() {   # step "<label>" command [args...]   (a shell function works too)
+  local label="$1" t0=${SECONDS} pid rc=0; shift
+  echo "---- ${label}: $*" >> "${LOG}"
+  "$@" < /dev/null >> "${LOG}" 2>&1 &
+  pid=$!
+  _watch "${pid}" "${label}" "${t0}"
+  wait "${pid}" || rc=$?
+  [ ${rc} = 0 ] || _fail "${label}" "${rc}"
+  _done "${label}" "${t0}"
+}
+apt_step() { # apt_step "<label>" <apt-get arguments>: a real progress bar, downloads then installs
+  local label="$1" t0=${SECONDS} pid rc=0 fifo kind pkg pct msg last=-1; shift
+  fifo="$(mktemp -u)"; mkfifo -m 600 "${fifo}"
+  echo "---- ${label}: apt-get $*" >> "${LOG}"
+  DEBIAN_FRONTEND=noninteractive apt-get -y -q -o APT::Status-Fd=3 "$@" < /dev/null 3> "${fifo}" >> "${LOG}" 2>&1 &
+  pid=$!
+  trap 'kill "${pid}" 2>/dev/null; rm -f "${fifo}"; echo >&2; die "Stopped."' INT TERM
+  [ ${TTY_OUT} = 1 ] && _bar 0 "${label}"
+  while IFS=: read -r kind pkg pct msg; do
+    pct="${pct%%.*}"; [[ "${pct}" =~ ^[0-9]+$ ]] || continue
+    case "${kind}" in
+      dlstatus) [ ${TTY_OUT} = 1 ] && _bar "${pct}" "Downloading  ${msg}" ;;
+      pmstatus) [ ${TTY_OUT} = 1 ] && _bar "${pct}" "Installing   ${pkg}" ;;
+      *) continue ;;
+    esac
+    if [ ${TTY_OUT} = 0 ] && [ $(( pct / 25 )) != "${last}" ]; then last=$(( pct / 25 )); echo "  ... ${label}: ${kind%status} ${pct}%" >&2; fi
+  done < "${fifo}"
+  wait "${pid}" || rc=$?
+  trap - INT TERM; rm -f "${fifo}"
+  [ ${rc} = 0 ] || _fail "${label}" "${rc}"
+  _done "${label}" "${t0}"
+}
+fetch() {  # fetch "<label>" <url> <file>: a download with a progress bar
+  local label="$1" url="$2" out="$3"
+  if [ ${TTY_OUT} = 1 ]; then
+    echo "  ${label}" >&2
+    curl -fL --progress-bar --retry 3 -o "${out}" "${url}" || die "Could not download ${url}"
+  else
+    curl -fsSL --retry 3 -o "${out}" "${url}" || die "Could not download ${url}"
+  fi
+}
+wait_until() { # wait_until "<label>" <seconds> command...: retry every 3s up to <seconds>, showing the wait; 0 = ready
+  local label="$1" limit="$2" t0=${SECONDS} i=0 s='|/-\' last=0; shift 2
+  [ ${TTY_OUT} = 1 ] || echo "  ... ${label}" >&2
+  while [ $(( SECONDS - t0 )) -lt "${limit}" ]; do
+    if "$@" >/dev/null 2>&1; then [ ${TTY_OUT} = 1 ] && _line "" && printf '\r' >&2; return 0; fi
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if [ ${TTY_OUT} = 1 ]; then _line "  ${s:i++%4:1} ${label}  ($(( SECONDS - t0 ))s)"
+      elif [ $(( SECONDS - last )) -ge 30 ]; then last=${SECONDS}; echo "  ... still waiting: ${label} ($(( SECONDS - t0 ))s)" >&2; fi
+      sleep 0.25
+    done
+  done
+  [ ${TTY_OUT} = 1 ] && _line "" && printf '\r' >&2
+  return 1
+}
 
 if [ -f "${CRED_FILE}" ] && { systemctl is-active --quiet zabbix-server 2>/dev/null || systemctl is-active --quiet grafana-server 2>/dev/null; }; then
   log "Already installed on this server"
@@ -45,37 +133,35 @@ case "${ID}" in
   *) die "This installer supports Ubuntu (22.04, 24.04, 26.04) and Debian (12, 13)." ;;
 esac
 echo "OS: ${PRETTY_NAME}   CPU: $(nproc) cores   RAM: $(free -m | awk 'NR==2{print $2}') MB"
-choose() {
-  case "${INSTALL:-}" in
-    zabbix|grafana|both) echo "${INSTALL}"; return ;;
-    "") ;;
-    *) die "INSTALL must be zabbix, grafana or both (got: ${INSTALL})" ;;
+# The question is read here, in the main shell: under sudo-rs (Ubuntu 26.04's sudo) a subshell such as
+# MODE="$(choose)" that reads the terminal is stopped by the kernel, so the installer froze after the answer.
+MODE=""
+case "${INSTALL:-}" in
+  zabbix|grafana|both) MODE="${INSTALL}" ;;
+  "") ;;
+  *) die "INSTALL must be zabbix, grafana or both (got: ${INSTALL})" ;;
+esac
+if [ -z "${MODE}" ] && ! { exec 3</dev/tty; } 2>/dev/null; then
+  echo "No terminal to ask on: installing both (set INSTALL=zabbix|grafana|both to choose)." >&2
+  MODE=both
+fi
+while [ -z "${MODE}" ]; do
+  echo
+  echo -e "\033[1;36m==> What do you want to install?\033[0m"
+  echo
+  echo "   1) Zabbix only"
+  echo "   2) Grafana only"
+  echo "   3) Zabbix + Grafana, connected   (Zabbix at https://<ip>/, Grafana at https://<ip>/grafana/)"
+  echo
+  ans=""; read -r -p "Choose 1, 2 or 3 [3]: " ans <&3 || ans=3
+  case "${ans:-3}" in
+    1) MODE=zabbix ;;
+    2) MODE=grafana ;;
+    3) MODE=both ;;
+    *) echo "Please type 1, 2 or 3." ;;
   esac
-  if ! { exec 3</dev/tty; } 2>/dev/null; then
-    echo "No terminal to ask on: installing both (set INSTALL=zabbix|grafana|both to choose)." >&2
-    echo both; return
-  fi
-  local ans
-  while true; do
-    {
-      echo
-      echo -e "\033[1;36m==> What do you want to install?\033[0m"
-      echo
-      echo "   1) Zabbix only"
-      echo "   2) Grafana only"
-      echo "   3) Zabbix + Grafana, connected   (Zabbix at https://<ip>/, Grafana at https://<ip>/grafana/)"
-      echo
-    } >&2
-    read -r -p "Choose 1, 2 or 3 [3]: " ans <&3 || ans=3
-    case "${ans:-3}" in
-      1) echo zabbix; return ;;
-      2) echo grafana; return ;;
-      3) echo both; return ;;
-      *) echo "Please type 1, 2 or 3." >&2 ;;
-    esac
-  done
-}
-MODE="$(choose)"
+done
+{ exec 3<&-; } 2>/dev/null || true
 WITH_ZABBIX=0; WITH_GRAFANA=0
 case "${MODE}" in zabbix) WITH_ZABBIX=1 ;; grafana) WITH_GRAFANA=1 ;; both) WITH_ZABBIX=1; WITH_GRAFANA=1 ;; esac
 echo "Installing: $( [ ${WITH_ZABBIX} = 1 ] && echo Zabbix)$( [ ${MODE} = both ] && echo ' + ')$( [ ${WITH_GRAFANA} = 1 ] && echo Grafana)"
@@ -85,8 +171,9 @@ for p in ${ports}; do
 done
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -q >/dev/null
-apt-get install -y -q curl ca-certificates openssl gnupg postgresql nginx >/dev/null
+log "Installing PostgreSQL and nginx"
+step "Updating the package lists" apt-get update -q
+apt_step "PostgreSQL, nginx" install curl ca-certificates openssl gnupg postgresql nginx
 systemctl enable --now postgresql >/dev/null 2>&1
 NAME="$(server_ip)"
 ADMIN_PASS="$(rand 16)"
@@ -144,12 +231,12 @@ if [ ${WITH_ZABBIX} = 1 ]; then
   fi
 
   log "Adding the official Zabbix ${ZABBIX_VERSION} repository"
-  tmp="$(mktemp -d)"; curl -fsSL -o "${tmp}/zabbix-release.deb" "$(rel_url "${ZABBIX_VERSION}")"
-  dpkg -i "${tmp}/zabbix-release.deb" >/dev/null; rm -rf "${tmp}"
-  apt-get update -q >/dev/null
+  tmp="$(mktemp -d)"; fetch "Downloading zabbix-release" "$(rel_url "${ZABBIX_VERSION}")" "${tmp}/zabbix-release.deb"
+  dpkg -i "${tmp}/zabbix-release.deb" >> "${LOG}" 2>&1; rm -rf "${tmp}"
+  step "Updating the package lists" apt-get update -q
 
   log "Installing Zabbix"
-  apt-get install -y -q zabbix-server-pgsql zabbix-frontend-php php-pgsql zabbix-nginx-conf zabbix-sql-scripts zabbix-agent2 >/dev/null
+  apt_step "Zabbix packages" install zabbix-server-pgsql zabbix-frontend-php php-pgsql zabbix-nginx-conf zabbix-sql-scripts zabbix-agent2
   ZBX_VER="$(dpkg-query -W -f='${Version}' zabbix-server-pgsql | sed -E 's/^[0-9]+://; s/-.*//')"
   echo "Zabbix ${ZBX_VER}"
 
@@ -157,9 +244,11 @@ if [ ${WITH_ZABBIX} = 1 ]; then
   ZDB_PASS="$(rand 24)"
   create_db zabbix "${ZDB_PASS}"
   if [ "$(sudo -u postgres psql -d zabbix -tAc "SELECT to_regclass('public.users') IS NOT NULL")" != "t" ]; then
-    echo "Loading the Zabbix schema (a minute)"
-    zcat /usr/share/zabbix/sql-scripts/postgresql/server.sql.gz \
-      | PGPASSWORD="${ZDB_PASS}" psql -q -h 127.0.0.1 -U zabbix -d zabbix -v ON_ERROR_STOP=1 >/dev/null
+    load_schema() {
+      zcat /usr/share/zabbix/sql-scripts/postgresql/server.sql.gz \
+        | PGPASSWORD="${ZDB_PASS}" psql -q -h 127.0.0.1 -U zabbix -d zabbix -v ON_ERROR_STOP=1 >/dev/null
+    }
+    step "Loading the Zabbix database schema (about a minute)" load_schema
   fi
 
   log "Configuring the Zabbix server and web frontend"
@@ -209,10 +298,10 @@ if [ ${WITH_GRAFANA} = 1 ]; then
   install -d -m 755 /etc/apt/keyrings
   curl -fsSL https://apt.grafana.com/gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/grafana.gpg
   echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
-  apt-get update -q >/dev/null
+  step "Updating the package lists" apt-get update -q
 
   log "Installing Grafana"
-  apt-get install -y -q grafana >/dev/null
+  apt_step "Grafana package" install grafana
   GRAFANA_VER="$(dpkg-query -W -f='${Version}' grafana)"
   echo "Grafana ${GRAFANA_VER}"
 
@@ -306,7 +395,7 @@ fi
 # shellcheck disable=SC2086
 systemctl enable ${units} >/dev/null 2>&1
 # shellcheck disable=SC2086
-systemctl restart ${units}
+step "Starting ${units}" systemctl restart ${units}
 
 # The well-known Zabbix default (Admin / zabbix) is replaced by the same random password Grafana got.
 if [ ${WITH_ZABBIX} = 1 ]; then
@@ -314,14 +403,9 @@ if [ ${WITH_ZABBIX} = 1 ]; then
   sudo -u postgres psql -d zabbix -v ON_ERROR_STOP=1 -q -c "UPDATE users SET passwd = '${HASH}' WHERE username = 'Admin';"
 fi
 
-wait_http() {  # wait_http <url> <want-regex>
-  local code=000
-  for _ in $(seq 1 60); do
-    code=$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 "$1" || true)
-    [[ "${code}" =~ $2 ]] && return 0
-    sleep 3
-  done
-  return 1
+http_is() { local code; code=$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 "$1" || true); [[ "${code}" =~ $2 ]]; }
+wait_http() {  # wait_http <url> <want-regex> [label]
+  wait_until "${3:-Waiting for $1}" 180 http_is "$1" "$2"
 }
 
 # ------------------------------------------------------------------ connect Grafana to Zabbix
@@ -342,7 +426,7 @@ try:
 except Exception:
     r = None
 print("" if r is None else r)' "$1"; }
-  wait_http "${API}" '^(200|412)$' || true
+  wait_http "${API}" '^(200|412)$' "Waiting for the Zabbix API" || true
   SID="$(zapi "" "{\"jsonrpc\":\"2.0\",\"method\":\"user.login\",\"params\":{\"username\":\"Admin\",\"password\":\"${ADMIN_PASS}\"},\"id\":1}" | jget "")"
   [ -n "${SID}" ] || die "Could not log in to the Zabbix API as Admin."
   # A read-only account for Grafana: a Super admin role (sees every host group, also new ones) whose API is
@@ -362,8 +446,7 @@ print("" if r is None else r)' "$1"; }
   zapi "${SID}" '{"jsonrpc":"2.0","method":"user.logout","params":[],"id":10}' >/dev/null
   [ -n "${TOKEN}" ] || die "Could not create the Zabbix API token for Grafana."
 
-  echo "Installing the Zabbix plugin for Grafana"
-  grafana cli plugins install alexanderzobnin-zabbix-app >/dev/null
+  step "Installing the Zabbix plugin for Grafana" grafana cli plugins install alexanderzobnin-zabbix-app
   chown -R grafana:grafana /var/lib/grafana/plugins
   install -d -o root -g grafana -m 750 /etc/grafana/provisioning/plugins /etc/grafana/provisioning/datasources \
     /etc/grafana/provisioning/dashboards /var/lib/grafana/dashboards
@@ -449,7 +532,8 @@ JSON
   chown -R grafana:grafana /var/lib/grafana/dashboards
   systemctl restart grafana-server
   # Proof: Grafana's own health check of the Zabbix data source.
-  if wait_http "http://127.0.0.1:3000/grafana/api/health" '^200$'; then
+  if wait_http "http://127.0.0.1:3000/grafana/api/health" '^200$' "Waiting for Grafana to start"; then
+    echo "  Checking Grafana -> Zabbix" >&2
     for _ in $(seq 1 20); do
       res="$(curl -s --max-time 20 -u "Admin:${ADMIN_PASS}" http://127.0.0.1:3000/grafana/api/datasources/uid/zabbix/health || true)"
       if echo "${res}" | grep -q '"status":"OK"'; then DS_OK=1; break; fi
@@ -461,10 +545,10 @@ JSON
 fi
 
 # ------------------------------------------------------------------ check + summary
-[ ${WITH_ZABBIX} = 1 ] && { wait_http "https://127.0.0.1/" '^200$' && echo "nginx -> Zabbix: OK" || warn "The Zabbix web page did not answer yet."; }
+[ ${WITH_ZABBIX} = 1 ] && { wait_http "https://127.0.0.1/" '^200$' "Waiting for the Zabbix web page" && echo "nginx -> Zabbix: OK" || warn "The Zabbix web page did not answer yet."; }
 if [ ${WITH_GRAFANA} = 1 ]; then
   gurl="https://127.0.0.1/login"; [ "${MODE}" = both ] && gurl="https://127.0.0.1/grafana/login"
-  wait_http "${gurl}" '^200$' && echo "nginx -> Grafana: OK" || warn "The Grafana web page did not answer yet."
+  wait_http "${gurl}" '^200$' "Waiting for the Grafana web page" && echo "nginx -> Grafana: OK" || warn "The Grafana web page did not answer yet."
 fi
 
 umask 077
