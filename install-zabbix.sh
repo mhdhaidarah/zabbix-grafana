@@ -36,7 +36,13 @@ LOG=/var/log/zabbix-grafana-install.log
 # spinner with the elapsed time and the step's latest line. A failed step prints the end of the log and stops.
 echo "==== $(date -u +"%F %T UTC")" >> "${LOG}"; chmod 600 "${LOG}"
 TTY_OUT=0; [ -t 2 ] && TTY_OUT=1
-COLS="$(tput cols 2>/dev/null || echo 80)"; [ "${COLS}" -ge 40 ] 2>/dev/null || COLS=80
+_cols() {  # the real width of the person's terminal (stderr), read again on every redraw so a resize is followed
+  local c; c="$(stty size <&2 2>/dev/null | awk '{print $2}')"
+  [ "${c:-0}" -ge 40 ] 2>/dev/null || c="$(tput cols 2>/dev/null || echo 100)"
+  [ "${c:-0}" -ge 40 ] 2>/dev/null || c=100
+  COLS="${c}"
+}
+_cols
 _line() { printf '\r\033[K%s' "${1:0:$((COLS - 1))}" >&2; }
 _bar() {   # _bar <percent> <text>
   local p="$1" w=24 f; [ "${p}" -gt 100 ] && p=100; f=$((p * w / 100))
@@ -54,7 +60,10 @@ _watch() { # _watch <pid> <label> <start>: spinner + elapsed + the newest log li
   [ ${TTY_OUT} = 1 ] || echo "  ... ${label}" >&2
   while kill -0 "${pid}" 2>/dev/null; do
     if [ ${TTY_OUT} = 1 ]; then
-      tail_line="$(tail -n 1 "${LOG}" 2>/dev/null | tr -d '\r' | tr -s '[:space:]' ' ')"
+      # The newest log line, without the date/time and INFO: prefix the Wazuh assistant (and others) put first.
+      tail_line="$(tail -n 1 "${LOG}" 2>/dev/null | tr -d '\r' | tr -s '[:space:]' ' ' \
+                   | sed -E 's#^[0-9]{2}/[0-9]{2}/[0-9]{4} [0-9:]{8} ##; s#^(INFO|DEBUG): ##')"
+      (( i % 8 )) || _cols
       _line "  ${s:i++%4:1} ${label}  ($(( SECONDS - t0 ))s)  ${tail_line}"
       sleep 0.25
     else
